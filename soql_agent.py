@@ -1,4 +1,4 @@
-"""Week 2 Wednesday: the model writes the SOQL, and run_soql() decides whether to run it."""
+"""Week 3 Wednesday: the agent sets row limits and logs every tool call."""
 import json
 import os
 import sys
@@ -6,66 +6,147 @@ import sys
 from dotenv import load_dotenv
 from openai import OpenAI
 
-from soql_tool import connect, run_soql
-# Temporary: hard-coded field names. Replace with a describe_object() tool later.
-INSTRUCTIONS = """You help Salesforce admins at small nonprofits that use NPSP.
-When a question needs data from the org, call run_soql with one SOQL query.
-When it does not need org data, answer in plain language without calling the tool.
+from describe_tool import describe_object
+from soql_tool import MAX_ROWS, connect, run_soql
+from tool_log import log_tool_call
+
+# The most tool calls for one question: lookups, queries and retries all count
+MAX_TOOL_CALLS = 6
+
+INSTRUCTIONS = f"""You help Salesforce admins at small nonprofits that use NPSP.
+When a question needs data from the org, use the tools to get it.
+When it does not need org data, answer in plain language without calling a tool.
+
+Looking up fields:
+- Before your first query on an object, call describe_object to get its real field names.
+- Use only field names, relationship names and picklist values that describe_object returned. Never guess them.
+- Describe each object only once per question.
+- If no field fits what the user asked for, say so instead of using a different one silently.
+
+Writing queries:
 - Donations are Opportunity records. Received donations have IsWon = true.
 - Recurring donations are npe03__Recurring_Donation__c records, not Opportunity.
 - Use SOQL date literals such as LAST_MONTH or THIS_YEAR where they fit.
-- Add LIMIT 50 or less when you list records.
-- On npe03__Recurring_Donation__c, use only these fields: Id, Name, npe03__Amount__c, npe03__Installment_Period__c, npe03__Next_Payment_Date__c, npsp__Status__c.
-- If a question needs a field that is not listed, say so instead of guessing.
-"""
+- Select only the fields you need to answer the question.
+- When you list records, set LIMIT to the number the user asked for. The most you can get is {MAX_ROWS}.
+- For counts and totals, use COUNT(Id) or SUM() in the query instead of adding up rows. Do not use COUNT(), and do not add LIMIT to a total.
+- Do not put a subquery in the SELECT list. Query the child object and use parent fields, such as Account.Name on Contact.
 
-# 1. The tool description: this is all the model knows about run_soql()
-TOOLS = [
-    {
+Using results:
+- If ok is false, read the error, fix the problem, and try again. Do not repeat the same call.
+- If ok is true with no rows, say that nothing matched. That is an answer, not an error.
+- If hit_limit is true, the list stopped at the limit and there may be more records. Never report the number of rows as the total.
+- If hit_limit is true and the user did not ask for a set number of records, tell them the list may be incomplete.
+- Answer in plain English using only what the tools returned. Never make up names or numbers.
+- If you could not get the data, say so and say what went wrong."""
+
+
+# 1. Describe a tool to the model. Both of our tools take one piece of text.
+def make_tool(name, description, input_name, input_description):
+    return {
         "type": "function",
-        "name": "run_soql",
-        "description": "Run one read-only SOQL SELECT query against the Salesforce NPSP org.",
+        "name": name,
+        "description": description,
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "A complete SOQL query that starts with SELECT.",
-                }
+                input_name: {"type": "string", "description": input_description}
             },
-            "required": ["query"],
+            "required": [input_name],
             "additionalProperties": False,
         },
         "strict": True,
     }
+
+
+TOOLS = [
+    make_tool(
+        "describe_object",
+        "List the real fields on one Salesforce object: API name, label, type, "
+        "lookup relationships and picklist values. Use it before querying the object.",
+        "object_name",
+        "The object's API name, such as Contact or npe03__Recurring_Donation__c.",
+    ),
+    make_tool(
+        "run_soql",
+        "Run one read-only SOQL SELECT query against the Salesforce NPSP org.",
+        "query",
+        "A complete SOQL query that starts with SELECT.",
+    ),
 ]
 
 
-# 2. Send the question and the tool description to the model
-def ask_model(client, model, question):
+# 2. Run whichever tool the model asked for
+def run_tool(sf, name, arguments):
+    if name == "describe_object":
+        return describe_object(sf, arguments["object_name"])
+    if name == "run_soql":
+        return run_soql(sf, arguments["query"])
+    return {"ok": False, "error": f"There is no tool called {name}."}
+
+
+# 3. Print a short summary so you can follow along
+def print_result(result):
+    if result.get("query_sent"):
+        print(f"  Sent: {result['query_sent']}")
+    if not result["ok"]:
+        print(f"  Failed: {result['error']}")
+    elif "fields" in result:
+        size = len(json.dumps(result))
+        print(f"  OK: {result['field_count']} fields ({size:,} characters sent to the model)")
+    else:
+        note = " (hit the limit, there may be more)" if result["hit_limit"] else ""
+        print(f"  OK: {result['returned']} rows{note}")
+
+
+# 4. Send the whole conversation so far to the model
+def ask_model(client, model, history, allow_tools):
     return client.responses.create(
         model=model,
         instructions=INSTRUCTIONS,
-        input=question,
+        input=history,
         tools=TOOLS,
+        tool_choice="auto" if allow_tools else "none",
         parallel_tool_calls=False,
     )
 
 
-# 3. If the model asked for the tool, our code runs it
-def handle_response(sf, response):
-    for item in response.output:
-        if item.type == "function_call" and item.name == "run_soql":
-            query = json.loads(item.arguments)["query"]
-            print(f"\nModel wrote:\n  {query}")
-            result = run_soql(sf, query)
-            print("\nrun_soql() returned:")
-            print(json.dumps(result, indent=2))
-            return
-    print(f"\nNo query needed. Model said:\n  {response.output_text}")
+# 5. The loop: ask, run the tool, log it, send back the result, repeat
+def run_agent(client, model, sf, question):
+    history = [{"role": "user", "content": question}]
+    calls_made = 0
+
+    while True:
+        # Once the limit is reached, the model can only answer in words
+        allow_tools = calls_made < MAX_TOOL_CALLS
+        response = ask_model(client, model, history, allow_tools)
+        history += response.output
+
+        calls = [item for item in response.output if item.type == "function_call"]
+        if not calls or not allow_tools:
+            return response.output_text or "The model did not return an answer."
+
+        for call in calls:
+            calls_made += 1
+            arguments = json.loads(call.arguments)
+            tool_input = ", ".join(arguments.values())
+            print(f"\n[Step {calls_made} of {MAX_TOOL_CALLS}] {call.name}: {tool_input}")
+
+            result = run_tool(sf, call.name, arguments)
+            print_result(result)
+            log_tool_call(question, calls_made, call.name, tool_input, result)
+
+            # call_id tells the model which request this result belongs to
+            history.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": call.call_id,
+                    "output": json.dumps(result),
+                }
+            )
 
 
-# 4. Ask one question
+# 6. Ask one question
 if __name__ == "__main__":
     load_dotenv()
     model = os.getenv("OPENAI_MODEL")
@@ -76,5 +157,5 @@ if __name__ == "__main__":
     if not question:
         sys.exit("No question entered.")
 
-    response = ask_model(OpenAI(), model, question)
-    handle_response(connect(), response)
+    answer = run_agent(OpenAI(), model, connect(), question)
+    print(f"\nAnswer:\n{answer}")
